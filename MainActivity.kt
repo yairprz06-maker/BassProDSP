@@ -310,8 +310,6 @@ Text(
     fontSize = 10.sp,
     modifier = Modifier.padding(bottom = 24.dp)
 )
-)
-)
             }
         }
     }
