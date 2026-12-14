@@ -1,12 +1,16 @@
 package com.bassprodsp
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.audiofx.Equalizer
+import android.media.audiofx.Visualizer
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,13 +21,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 private val Bg = Color(0xFF08090C)
 private val Panel = Color(0xFF151820)
@@ -41,11 +50,35 @@ private data class EqBand(
 class MainActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private var equalizer: Equalizer? = null
+    private var visualizer: Visualizer? = null
+
     private val bandControls = mutableStateListOf<EqBand>()
+
+    private val spectrumBars = mutableStateListOf<Float>().apply {
+        repeat(24) { add(0.03f) }
+    }
+
     private var eqMessage by mutableStateOf(
         "Selecciona una canción para activar el ecualizador."
     )
+
+    private var spectrumMessage by mutableStateOf(
+        "El analizador se activa al reproducir música."
+    )
+
     private var currentPreset by mutableStateOf("MIXTO")
+
+    private val requestAudioPermission =
+        registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (granted) {
+                startVisualizer()
+            } else {
+                spectrumMessage =
+                    "Permiso no concedido. El analizador está desactivado."
+            }
+        }
 
     private val pickAudio =
         registerForActivityResult(
@@ -56,6 +89,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         player = ExoPlayer.Builder(this).build()
 
         setContent {
@@ -70,6 +104,8 @@ class MainActivity : ComponentActivity() {
             ) {
                 BassProScreen(
                     bands = bandControls,
+                    spectrumBars = spectrumBars,
+                    spectrumMessage = spectrumMessage,
                     eqMessage = eqMessage,
                     currentPreset = currentPreset,
                     onPick = {
@@ -92,7 +128,9 @@ class MainActivity : ComponentActivity() {
                     onBandChange = { index, level ->
                         setBand(index, level)
                     },
-                    onPreset = { applyPreset(it) }
+                    onPreset = {
+                        applyPreset(it)
+                    }
                 )
             }
         }
@@ -129,6 +167,105 @@ class MainActivity : ComponentActivity() {
         } else {
             refreshBands()
             eqMessage = "Ecualizador Android activo."
+        }
+
+        requestVisualizerPermission()
+    } 
+        private fun requestVisualizerPermission() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            startVisualizer()
+        } else {
+            requestAudioPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun startVisualizer() {
+        val session = player?.audioSessionId ?: 0
+
+        if (session <= 0) {
+            spectrumMessage = "No se pudo obtener la sesión de audio."
+            return
+        }
+
+        runCatching {
+            visualizer?.release()
+
+            val effect = Visualizer(session)
+            effect.captureSize = Visualizer.getCaptureSizeRange()[1]
+
+            effect.setDataCaptureListener(
+                object : Visualizer.OnDataCaptureListener {
+
+                    override fun onWaveFormDataCapture(
+                        visualizer: Visualizer?,
+                        waveform: ByteArray?,
+                        samplingRate: Int
+                    ) = Unit
+
+                    override fun onFftDataCapture(
+                        visualizer: Visualizer?,
+                        fft: ByteArray,
+                        samplingRate: Int
+                    ) {
+                        val values = FloatArray(24)
+                        val binCount = fft.size / 2
+
+                        for (i in values.indices) {
+                            val start = (2.0.pow(i * 0.35)).toInt()
+                                .coerceIn(1, (binCount - 1).coerceAtLeast(1))
+
+                            val end = (2.0.pow((i + 1) * 0.35)).toInt()
+                                .coerceAtLeast(start + 1)
+                                .coerceAtMost(binCount)
+
+                            var total = 0.0
+                            var count = 0
+
+                            for (bin in start until end) {
+                                val real = fft[2 * bin].toInt()
+                                val imaginary = fft[2 * bin + 1].toInt()
+
+                                total += kotlin.math.sqrt(
+                                    (real * real + imaginary * imaginary).toDouble()
+                                )
+                                count++
+                            }
+
+                            val average =
+                                if (count > 0) total / count else 0.0
+
+                            values[i] = (average / 95.0)
+                                .toFloat()
+                                .coerceIn(0.03f, 1f)
+                        }
+
+                        runOnUiThread {
+                            values.indices.forEach { index ->
+                                val smoothed = maxOf(
+                                    values[index],
+                                    spectrumBars[index] * 0.72f
+                                )
+
+                                spectrumBars[index] = smoothed
+                            }
+                        }
+                    }
+                },
+                Visualizer.getMaxCaptureRate() / 2,
+                false,
+                true
+            )
+
+            effect.enabled = true
+            visualizer = effect
+
+            spectrumMessage = "ANALIZANDO AUDIO EN TIEMPO REAL"
+
+        }.onFailure {
+            spectrumMessage =
+                "El analizador no está disponible en este dispositivo."
         }
     }
 
@@ -170,39 +307,45 @@ class MainActivity : ComponentActivity() {
 
             currentPreset = "PERSONALIZADO"
         }
-    }
-        private fun applyPreset(name: String) {
+    } 
+        private fun applyPreset(preset: String) {
         val eq = equalizer ?: return
 
+        val values = when (preset) {
+            "BASS" -> listOf(8, 6, 2, 0, -2)
+            "LOUD" -> listOf(6, 4, 2, 4, 6)
+            "ROCK" -> listOf(5, 3, -2, 3, 5)
+            "FLAT" -> listOf(0, 0, 0, 0, 0)
+            else -> listOf(4, 3, 2, 3, 4)
+        }
+
         runCatching {
-            val range = eq.bandLevelRange
-            val min = range[0].toInt()
-            val max = range[1].toInt()
-
-            val values = when (name) {
-                "BASS" -> listOf(800, 700, 500, 250, 100, 0, -100, -200, -300, -400)
-                "LOUD" -> listOf(400, 300, 200, 100, 0, 100, 200, 300, 400, 300)
-                "ROCK" -> listOf(300, 200, -100, -200, 100, 300, 400, 300, 200, 300)
-                "FLAT" -> List(bandControls.size) { 0 }
-                else -> List(bandControls.size) { 100 }
-            }
-
             bandControls.forEachIndexed { index, band ->
-                val requested = values.getOrElse(index) { 0 }
-                val level = requested.coerceIn(min, max)
-                eq.setBandLevel(index.toShort(), level.toShort())
-                bandControls[index] = band.copy(level = level)
+                val value = values.getOrElse(index) { 0 }
+                val level = (value * 100)
+                    .coerceIn(band.minLevel, band.maxLevel)
+
+                eq.setBandLevel(
+                    band.index.toShort(),
+                    level.toShort()
+                )
             }
 
-            currentPreset = name
+            currentPreset = preset
+            refreshBands()
         }
     }
 
     override fun onDestroy() {
+        visualizer?.release()
+        visualizer = null
+
         equalizer?.release()
         equalizer = null
+
         player?.release()
         player = null
+
         super.onDestroy()
     }
 }
@@ -210,6 +353,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun BassProScreen(
     bands: List<EqBand>,
+    spectrumBars: List<Float>,
+    spectrumMessage: String,
     eqMessage: String,
     currentPreset: String,
     onPick: () -> Unit,
@@ -225,23 +370,23 @@ private fun BassProScreen(
         color = Bg
     ) {
         LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item {
                 Column {
                     Text(
                         "BASS PRO DSP",
-                        color = Red,
+                        color = Color.White,
                         fontSize = 27.sp,
                         fontWeight = FontWeight.Black
                     )
                     Text(
-                        "CAR AUDIO • SOUND CONTROL",
-                        color = Muted,
-                        fontSize = 11.sp
+                        "CAR AUDIO • DIGITAL SOUND",
+                        color = Red,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }
@@ -267,145 +412,50 @@ private fun BassProScreen(
 
                         Button(
                             onClick = onPick,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Red
+                            )
                         ) {
-                            Icon(Icons.Default.LibraryMusic, null)
+                            Icon(
+                                Icons.Default.FolderOpen,
+                                contentDescription = null
+                            )
                             Spacer(Modifier.width(8.dp))
                             Text("SELECCIONAR MÚSICA")
                         }
 
-                        OutlinedButton(
-                            onClick = {
-                                playing = !playing
-                                onPlayPause()
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(
-                                if (playing) Icons.Default.Pause
-                                else Icons.Default.PlayArrow,
-                                null
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(if (playing) "PAUSAR" else "REPRODUCIR")
-                        }
-
-                        OutlinedButton(
-                            onClick = onBluetooth,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(Icons.Default.Bluetooth, null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("CONFIGURAR BLUETOOTH")
-                        }
-                    }
-                }
-            }
-
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = Panel
-                    ),
-                    shape = RoundedCornerShape(18.dp)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            "ECUALIZADOR GRÁFICO",
-                            color = Red,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        Text(
-                            eqMessage,
-                            color = Muted,
-                            fontSize = 12.sp
-                        )
-
-                        Text(
-                            "Perfil: $currentPreset",
-                            color = Color.White,
-                            fontWeight = FontWeight.SemiBold
-                        )
-
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            listOf(
-                                "MIXTO", "BASS", "LOUD", "ROCK", "FLAT"
-                            ).forEach { preset ->
-                                Button(
-                                    onClick = { onPreset(preset) },
-                                    modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(
-                                        horizontal = 2.dp,
-                                        vertical = 8.dp
-                                    )
-                                ) {
-                                    Text(
-                                        preset,
-                                        fontSize = 9.sp
-                                    )
+                            IconButton(
+                                onClick = {
+                                    playing = !playing
+                                    onPlayPause()
                                 }
+                            ) {
+                                Icon(
+                                    if (playing) Icons.Default.Pause
+                                    else Icons.Default.PlayArrow,
+                                    contentDescription = "Reproducir o pausar",
+                                    tint = Red
+                                )
+                            }
+
+                            OutlinedButton(onClick = onBluetooth) {
+                                Icon(
+                                    Icons.Default.Bluetooth,
+                                    contentDescription = null
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("BLUETOOTH")
                             }
                         }
                     }
                 }
             }
-                        items(bands) { band ->
-                Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = Panel
-                    ),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                if (band.frequencyHz >= 1000)
-                                    "${band.frequencyHz / 1000.0} kHz"
-                                else
-                                    "${band.frequencyHz} Hz",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold
-                            )
-
-                            Text(
-                                "${(band.level / 100.0).let {
-                                    if (it > 0) "+$it" else "$it"
-                                }} dB",
-                                color = Red
-                            )
-                        }
-
-                        Slider(
-                            value = band.level.toFloat(),
-                            onValueChange = {
-                                onBandChange(
-                                    band.index,
-                                    it.roundToInt()
-                                )
-                            },
-                            valueRange = band.minLevel.toFloat()..
-                                band.maxLevel.toFloat()
-                        )
-                    }
-                }
-            }
 
             item {
                 Card(
@@ -418,39 +468,153 @@ private fun BassProScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text(
-                            "SISTEMA DE SUBWOOFER",
+                            "ANALIZADOR DE ESPECTRO",
                             color = Red,
                             fontWeight = FontWeight.Bold
                         )
+
+                        SpectrumAnalyzer(spectrumBars)
+
                         Text(
-                            "Configuración de audio para tu sistema de car audio.",
-                            color = Color.White
-                        )
-                        Text(
-                            "El ecualizador modifica el sonido general. " +
-                                "Los filtros, fase, ganancia y cortes " +
-                                "independientes requieren un DSP externo compatible.",
+                            spectrumMessage,
                             color = Muted,
-                            fontSize = 12.sp
+                            fontSize = 11.sp
                         )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("GRAVES", color = Red, fontSize = 10.sp)
+                            Text("MEDIOS", color = Color(0xFFFF8A24), fontSize = 10.sp)
+                            Text("AGUDOS", color = Color(0xFFFFD43B), fontSize = 10.sp)
+                        }
                     }
                 }
             }
 
             item {
                 Text(
-                    "BASS PRO DSP • VERSION 2.0",
-                    color = Muted,
-                    fontSize = 11.sp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 12.dp),
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    "ECUALIZADOR • $currentPreset",
+                    color = Red,
+                    fontWeight = FontWeight.Bold
                 )
             }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    listOf("MIXTO", "BASS", "LOUD", "ROCK", "FLAT")
+                        .forEach { preset ->
+                            FilterChip(
+                                selected = currentPreset == preset,
+                                onClick = { onPreset(preset) },
+                                label = {
+                                    Text(preset, fontSize = 10.sp)
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Red,
+                                    selectedLabelColor = Color.White
+                                )
+                            )
+                        }
+                }
+            }
+
+            item {
+                Text(
+                    eqMessage,
+                    color = Muted,
+                    fontSize = 11.sp
+                )
+            }
+
+            items(bands, key = { it.index }) { band ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 5.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "${band.frequencyHz} Hz",
+                            color = Color.White,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            "${band.level} mB",
+                            color = Red,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    Slider(
+                        value = band.level.toFloat(),
+                        onValueChange = {
+                            onBandChange(band.index, it.roundToInt())
+                        },
+                        valueRange = band.minLevel.toFloat()..
+                            band.maxLevel.toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Red,
+                            activeTrackColor = Red
+                        )
+                    )
+                }
+            }
+
+            item {
+                Text(
+                    "BASS PRO DSP • VERSION 3.0",
+                    color = Muted,
+                    fontSize = 10.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp)
+                )
+            }
+        }
+    }
+}
+@Composable
+private fun SpectrumAnalyzer(bars: List<Float>) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(145.dp)
+    ) {
+        val barCount = 24
+        val gap = 5.dp.toPx()
+        val barWidth =
+            (size.width - gap * (barCount - 1)) / barCount
+
+        bars.forEachIndexed { index, value ->
+            val height = (size.height * value.coerceIn(0.03f, 1f))
+                .coerceAtLeast(4.dp.toPx())
+
+            val color = when {
+                index < 8 -> Color(0xFFFF343F)
+                index < 16 -> Color(0xFFFF8A24)
+                else -> Color(0xFFFFD43B)
+            }
+
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(
+                    x = index * (barWidth + gap),
+                    y = size.height - height
+                ),
+                size = Size(barWidth, height),
+                cornerRadius = CornerRadius(5.dp.toPx())
+            )
         }
     }
 }
