@@ -12,8 +12,8 @@ android {
         applicationId = "com.bassprodsp"
         minSdk = 23
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.8"
+        versionCode = 20
+        versionName = "2.0"
     }
 
     buildFeatures {
